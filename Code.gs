@@ -1,12 +1,13 @@
 const LINE_TOKEN = 'ใส่ LINE token ของนาย';
 const CALENDAR_ID = 'primary';
 const OPENAI_KEY = 'ใส่ OpenAI key ของนาย';
+const WEATHER_KEY = 'ใส่ OpenWeather key ของนาย'; // ไม่ได้ใช้ — getWeather() อ่านจาก Script Properties
 const FINANCE_SPREADSHEET_ID = '1gmlWyRWMA1qFS7FC11-bLEV_RgjVgKqJnQ3fyJrK6S8';
 
 const NEWS_SOURCES = [
-  { label: '📰 ทั่วไป', url: 'https://www.thaipbs.or.th/news/rss', count: 5 },
-  { label: '💻 IT', url: 'https://www.blognone.com/news/rss', count: 4 },
-  { label: '⚽ กีฬา', url: 'https://www.thairath.co.th/rss/sport.xml', count: 3 },
+  { label: '📰 ทั่วไป', url: 'https://www.matichon.co.th/feed', count: 5 },
+  { label: '💻 IT', url: 'https://www.techtalkthai.com/feed/', count: 4 },
+  { label: '⚽ กีฬา', url: 'https://www.smmsport.com/feed/', count: 3 },
 ];
 
 // ─────────────────────────────────────────────
