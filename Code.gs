@@ -10,25 +10,94 @@ const NEWS_SOURCES = [
 ];
 
 // ─────────────────────────────────────────────
+// ผู้ใช้หลายคน
+// • เจ้าของ (USER_ID)      ใช้ได้ทุกอย่าง ข้อมูลเดิมทั้งหมดเป็นของเจ้าของ
+// • สมาชิก (MEMBERS)       ใช้ได้เฉพาะนัดหมาย/เตือนความจำ/อากาศ/คุย
+//                          แต่ละคนมีปฏิทินของตัวเองในบัญชี Google ของเจ้าของ
+// • คนแปลกหน้า            บอทไม่ทำอะไรให้ แค่ส่งคำขอไปให้เจ้าของกด "อนุญาต"
+// ─────────────────────────────────────────────
+let CURRENT = null; // { userId, role: 'owner'|'member', name, calendarId } — null = รันจาก trigger ในนามเจ้าของ
+
+function getOwnerId() { return PropertiesService.getScriptProperties().getProperty('USER_ID'); }
+function getMembers() { return JSON.parse(PropertiesService.getScriptProperties().getProperty('MEMBERS') || '{}'); }
+function saveMembers(m) { PropertiesService.getScriptProperties().setProperty('MEMBERS', JSON.stringify(m)); }
+function getPending() { return JSON.parse(PropertiesService.getScriptProperties().getProperty('PENDING_MEMBERS') || '{}'); }
+function savePending(p) { PropertiesService.getScriptProperties().setProperty('PENDING_MEMBERS', JSON.stringify(p)); }
+
+function contextFor(userId) {
+  if (!userId) return null;
+  if (userId === getOwnerId()) return { userId: userId, role: 'owner', name: 'เจ้าของ', calendarId: CALENDAR_ID };
+  const m = getMembers()[userId];
+  if (m) return { userId: userId, role: 'member', name: m.name, calendarId: m.calendarId };
+  return null;
+}
+
+function allContexts() {
+  const list = [];
+  const owner = getOwnerId();
+  if (owner) list.push(contextFor(owner));
+  Object.keys(getMembers()).forEach(id => list.push(contextFor(id)));
+  return list;
+}
+
+function isOwner() { return !CURRENT || CURRENT.role === 'owner'; }
+
+function getCalendar() {
+  const id = CURRENT ? CURRENT.calendarId : CALENDAR_ID;
+  const cal = CalendarApp.getCalendarById(id);
+  if (!cal) throw new Error('ไม่พบปฏิทิน ' + id);
+  return cal;
+}
+
+// ค่าที่แยกรายคน — เจ้าของใช้ชื่อ key เดิม (ข้อมูลเก่ายังอยู่ครบ) สมาชิกต่อท้ายด้วย userId
+function userKey(base) {
+  return isOwner() ? base : base + '_' + CURRENT.userId;
+}
+
+// รันงานของ trigger ให้ทีละคน คนหนึ่งพังไม่ลากคนอื่น
+function forEachUser(task, label) {
+  allContexts().forEach(ctx => {
+    CURRENT = ctx;
+    try { task(); } catch (err) { Logger.log('❌ ' + label + ' (' + ctx.name + '): ' + err.message); }
+  });
+  CURRENT = null;
+}
+
+function ownerOnly(replyToken, fn) {
+  if (isOwner()) { fn(); return; }
+  reply(replyToken, '🔒 เรื่องนี้เป็นข้อมูลส่วนตัวของเจ้าของบอทค่ะ\n\nที่ใช้ได้:\n📌 บันทึกนัด เช่น "หาหมอฟัน พรุ่งนี้ 10 โมง"\n📅 "ดูนัด" / "ดูนัดสัปดาห์นี้"\n✏️ "แก้นัด ..." / 🗑 "ยกเลิกนัด ..."\n🌤 "อากาศ" (แชร์ตำแหน่งก่อน)\n💬 คุยเล่นได้เลย');
+}
+
+// ─────────────────────────────────────────────
 function doPost(e) {
   try {
     const body = JSON.parse(e.postData.contents);
     const evt = body.events && body.events[0];
     if (!evt || evt.type !== 'message') return ok();
+    // กลุ่ม/ห้องแชทยังไม่รองรับ — เงียบไว้ ไม่ให้ใครในกลุ่มเห็นข้อมูลของเจ้าของ
+    if (!evt.source || evt.source.type !== 'user') return ok();
+    const userId = evt.source.userId;
+    const props = PropertiesService.getScriptProperties();
+    if (!props.getProperty('USER_ID')) props.setProperty('USER_ID', userId);
+    CURRENT = contextFor(userId);
+    if (!CURRENT) { handleStranger(userId, evt.replyToken); return ok(); }
+
     if (evt.message.type === 'location') { handleSetLocation(evt.message, evt.replyToken); return ok(); }
     if (evt.message.type !== 'text') return ok();
-    const props = PropertiesService.getScriptProperties();
-    if (!props.getProperty('USER_ID')) props.setProperty('USER_ID', evt.source.userId);
     const text = evt.message.text.trim();
+    if (isOwner() && handleMemberAdmin(text, evt.replyToken)) return ok();
     if (/^ตั้งชื่อ\s/.test(text)) {
       const name = text.replace(/^ตั้งชื่อ\s+/, '').trim();
-      const props2 = PropertiesService.getScriptProperties();
-      const profile2 = JSON.parse(props2.getProperty('USER_PROFILE') || '{}');
+      const profile2 = JSON.parse(props.getProperty(userKey('USER_PROFILE')) || '{}');
       profile2['ชื่อบอท'] = name;
-      props2.setProperty('USER_PROFILE', JSON.stringify(profile2));
+      props.setProperty(userKey('USER_PROFILE'), JSON.stringify(profile2));
       reply(evt.replyToken, '✅ ตั้งชื่อเป็น "' + name + '" แล้วค่ะ');
       return ok();
     }
+    // ต้องเช็คก่อนคำสั่ง "ยกเลิก/ลบ" ด้านล่าง เพราะขึ้นต้นด้วย "ลบ" เหมือนกัน
+    // (เดิมอยู่หลังกัน ทำให้ "ลบ" / "ลบบัตร" ไปตกที่ยกเลิกนัดและไม่เคยทำงาน)
+    if (/^ลบบัตร\s/.test(text)) { ownerOnly(evt.replyToken, () => handleDeleteCard(text, evt.replyToken)); return ok(); }
+    if (/^(ลบ|ลบล่าสุด|undo)$/.test(text)) { ownerOnly(evt.replyToken, () => handleFinanceDeleteLast(evt.replyToken)); return ok(); }
     if (/^(ยกเลิก|ลบนัด|ลบ)/.test(text)) { handleCancel(text, evt.replyToken); return ok(); }
     if (/^(ดูนัด|เช็คนัด|นัดวัน|ตารางนัด|วีคนี้|สัปดาห์นี้|สัปดาห์หน้า|เดือนนี้)|นัด.*(สัปดาห์|วีค|เดือน)/.test(text)) { handleViewEvents(text, evt.replyToken); return ok(); }
     if (/^(แก้นัด|เปลี่ยนนัด|ย้ายนัด|แก้ไขนัด)/.test(text)) { handleEditEvent(text, evt.replyToken); return ok(); }
@@ -40,33 +109,160 @@ function doPost(e) {
       return ok();
     }
 
-    // Credit card commands
-    if (/^(จ่ายแล้ว|ยังไม่จ่าย)(\s|$)/.test(text)) { handleCardPaid(text, evt.replyToken); return ok(); }
-    if (/^(ดูบัตร|บัตรของฉัน|บัตรทั้งหมด|มีบัตรอะไรบ้าง)$/.test(text)) { handleListCards(evt.replyToken); return ok(); }
-    if (/^ลบบัตร\s/.test(text)) { handleDeleteCard(text, evt.replyToken); return ok(); }
-    if (/บัตร.*(ครบ|ชำระ|จ่าย|วันที่\s*\d)|เพิ่มบัตร/.test(text)) { handleAddCard(text, evt.replyToken); return ok(); }
+    // Credit card commands — เจ้าของเท่านั้น
+    const rt = evt.replyToken;
+    if (/^(จ่ายแล้ว|ยังไม่จ่าย)(\s|$)/.test(text)) { ownerOnly(rt, () => handleCardPaid(text, rt)); return ok(); }
+    if (/^(ดูบัตร|บัตรของฉัน|บัตรทั้งหมด|มีบัตรอะไรบ้าง)$/.test(text)) { ownerOnly(rt, () => handleListCards(rt)); return ok(); }
+    if (/บัตร.*(ครบ|ชำระ|จ่าย|วันที่\s*\d)|เพิ่มบัตร/.test(text)) { ownerOnly(rt, () => handleAddCard(text, rt)); return ok(); }
 
-    // Finance commands
-    if (/^(ยอด|สรุปการเงิน|ดูยอด|ดูเงิน|เงินเดือนนี้)$/.test(text)) { handleFinanceSummary(evt.replyToken); return ok(); }
-    if (/^(วันนี้|รายการวันนี้|วันนี้ใช้อะไร)$/.test(text)) { handleFinanceToday(evt.replyToken); return ok(); }
-    if (/^(ลบ|ลบล่าสุด|undo)$/.test(text)) { handleFinanceDeleteLast(evt.replyToken); return ok(); }
-    if (/^(งบ|ดูงบ|งบประมาณ)$/.test(text)) { handleFinanceBudget(evt.replyToken); return ok(); }
-    if (/^(สุขภาพ|สุขภาพการเงิน|health)$/.test(text)) { handleFinanceHealth(evt.replyToken); return ok(); }
-    if (/^(ยอดหมวด|แยกหมวด|รายจ่ายหมวด)$/.test(text)) { handleFinanceCategorySummary(evt.replyToken); return ok(); }
-    if (/^(ออม|รายรับ|รายจ่าย)\s/.test(text) || /^(รับ|จ่าย)\s/.test(text) || /^ค่า/.test(text)) { handleFinanceRecord(text, evt.replyToken); return ok(); }
-    if (mightBeFinance(text)) { handleFinanceRecord(text, evt.replyToken); return ok(); }
+    // Finance commands — เจ้าของเท่านั้น
+    if (/^(ยอด|สรุปการเงิน|ดูยอด|ดูเงิน|เงินเดือนนี้)$/.test(text)) { ownerOnly(rt, () => handleFinanceSummary(rt)); return ok(); }
+    if (/^(วันนี้|รายการวันนี้|วันนี้ใช้อะไร)$/.test(text)) { ownerOnly(rt, () => handleFinanceToday(rt)); return ok(); }
+    if (/^(งบ|ดูงบ|งบประมาณ)$/.test(text)) { ownerOnly(rt, () => handleFinanceBudget(rt)); return ok(); }
+    if (/^(สุขภาพ|สุขภาพการเงิน|health)$/.test(text)) { ownerOnly(rt, () => handleFinanceHealth(rt)); return ok(); }
+    if (/^(ยอดหมวด|แยกหมวด|รายจ่ายหมวด)$/.test(text)) { ownerOnly(rt, () => handleFinanceCategorySummary(rt)); return ok(); }
+    // บันทึกรายจ่ายจับจากรูปแบบข้อความ — สมาชิกข้ามไปเป็นนัด/คุยแทน ไม่บันทึกลงบัญชีของเจ้าของ
+    if (isOwner()) {
+      if (/^(ออม|รายรับ|รายจ่าย)\s/.test(text) || /^(รับ|จ่าย)\s/.test(text) || /^ค่า/.test(text)) { handleFinanceRecord(text, rt); return ok(); }
+      if (mightBeFinance(text)) { handleFinanceRecord(text, rt); return ok(); }
+    }
 
     const parsed = parseAppointmentWithAI(text);
     if (parsed) {
-      CalendarApp.getCalendarById(CALENDAR_ID).createEvent(parsed.title, parsed.start, parsed.end);
+      getCalendar().createEvent(parsed.title, parsed.start, parsed.end);
       const ds = Utilities.formatDate(parsed.start, 'Asia/Bangkok', 'dd/MM/yyyy HH:mm');
-      reply(evt.replyToken, '✅ บันทึกนัดแล้ว!\n📌 ' + parsed.title + '\n🗓 ' + ds + ' น.');
+      reply(rt, '✅ บันทึกนัดแล้ว!\n📌 ' + parsed.title + '\n🗓 ' + ds + ' น.');
     } else {
       const aiReply = callOpenAI(text);
-      reply(evt.replyToken, aiReply);
+      reply(rt, aiReply);
     }
     return ok();
-  } catch(err) { return ok(); }
+  } catch(err) {
+    Logger.log('❌ doPost ล้มเหลว: ' + err.message + '\n' + err.stack);
+    return ok();
+  }
+}
+
+// ─────────────────────────────────────────────
+// สมาชิก: ขออนุญาต / อนุญาต / ปฏิเสธ / ดู / ลบ
+// ─────────────────────────────────────────────
+function getLineDisplayName(userId) {
+  try {
+    const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/profile/' + userId, {
+      headers: { 'Authorization': 'Bearer ' + LINE_TOKEN },
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() !== 200) {
+      Logger.log('⚠️ อ่านชื่อ LINE ไม่ได้ HTTP ' + res.getResponseCode() + ' ' + res.getContentText());
+      return null;
+    }
+    return JSON.parse(res.getContentText()).displayName || null;
+  } catch (err) {
+    Logger.log('⚠️ อ่านชื่อ LINE ไม่ได้: ' + err.message);
+    return null;
+  }
+}
+
+// คนที่ยังไม่ได้รับอนุญาต — แจ้งเจ้าของครั้งเดียว ทักซ้ำไม่แจ้งซ้ำ (reply ไม่กินโควต้า)
+function handleStranger(userId, replyToken) {
+  const pending = getPending();
+  if (pending[userId] && pending[userId].rejected) return; // ปฏิเสธไปแล้ว เงียบไว้
+  if (!pending[userId]) {
+    const name = getLineDisplayName(userId) || ('ผู้ใช้ ' + userId.substring(0, 6));
+    pending[userId] = { name: name, requestedAt: new Date().toISOString() };
+    savePending(pending);
+    CURRENT = null; // push ไปหาเจ้าของ
+    push('👤 มีคนขอใช้บอท: ' + name + '\n\nพิมพ์ "อนุญาต ' + name + '"\nเพื่อให้ใช้นัดหมาย/เตือนความจำได้ (ไม่เห็นข้อมูลการเงิน)\n\nหรือ "ปฏิเสธ ' + name + '"');
+  }
+  reply(replyToken, '🙏 สวัสดีค่ะ ส่งคำขอใช้งานไปให้เจ้าของบอทแล้วนะคะ\nพอได้รับอนุญาตจะทักกลับไปเลยค่ะ');
+}
+
+function findByName(map, query) {
+  const ids = Object.keys(map);
+  if (!query) return ids;
+  const q = query.toLowerCase();
+  const exact = ids.filter(id => String(map[id].name).toLowerCase() === q);
+  return exact.length ? exact : ids.filter(id => String(map[id].name).toLowerCase().indexOf(q) >= 0);
+}
+
+// คืน true ถ้าเป็นคำสั่งจัดการสมาชิก (เจ้าของเท่านั้น)
+function handleMemberAdmin(text, replyToken) {
+  let m;
+  if (/^(ดูสมาชิก|สมาชิก|ผู้ใช้)$/.test(text)) { handleListMembers(replyToken); return true; }
+  if ((m = text.match(/^อนุญาต(?:\s+(.+))?$/))) { handleApprove(m[1], replyToken, false); return true; }
+  if ((m = text.match(/^ปฏิเสธ(?:\s+(.+))?$/))) { handleApprove(m[1], replyToken, true); return true; }
+  if ((m = text.match(/^ลบสมาชิก\s+(.+)$/))) { handleRemoveMember(m[1].trim(), replyToken); return true; }
+  return false;
+}
+
+function handleApprove(query, replyToken, reject) {
+  const pending = getPending();
+  const open = {};
+  Object.keys(pending).forEach(id => { if (!pending[id].rejected) open[id] = pending[id]; });
+  const ids = findByName(open, query && query.trim());
+  if (ids.length === 0) { reply(replyToken, '📭 ไม่มีคำขอที่รออยู่' + (query ? 'ชื่อ "' + query.trim() + '"' : '') + 'ค่ะ'); return; }
+  if (ids.length > 1) {
+    reply(replyToken, '❓ มีคำขอหลายคน ระบุชื่อด้วยนะคะ\n' + ids.map(id => '• "' + (reject ? 'ปฏิเสธ ' : 'อนุญาต ') + open[id].name + '"').join('\n'));
+    return;
+  }
+  const id = ids[0];
+  const req = pending[id];
+
+  if (reject) {
+    req.rejected = true;
+    savePending(pending);
+    reply(replyToken, '🚫 ปฏิเสธ ' + req.name + ' แล้วค่ะ บอทจะไม่ตอบคนนี้อีก');
+    return;
+  }
+
+  // ปฏิทินของสมาชิกสร้างในบัญชีของเจ้าของ แล้วเจ้าของแชร์ให้เองทาง Google Calendar
+  const cal = CalendarApp.createCalendar('นัดของ ' + req.name, { timeZone: 'Asia/Bangkok' });
+  const members = getMembers();
+  members[id] = { name: req.name, calendarId: cal.getId(), approvedAt: new Date().toISOString() };
+  saveMembers(members);
+  delete pending[id];
+  savePending(pending);
+
+  reply(replyToken,
+    '✅ อนุญาต ' + req.name + ' แล้วค่ะ\n' +
+    '📅 สร้างปฏิทิน "นัดของ ' + req.name + '" ให้แล้ว\n\n' +
+    'ถ้าอยากให้ ' + req.name + ' เห็นนัดในแอป Google Calendar ด้วย:\n' +
+    '1. เปิด calendar.google.com บนคอม\n' +
+    '2. ที่ "นัดของ ' + req.name + '" กด ⋮ → การตั้งค่าและการแชร์\n' +
+    '3. แชร์กับบุคคลที่เจาะจง → ใส่ Gmail ของ ' + req.name + '\n' +
+    '4. สิทธิ์ "ทำการเปลี่ยนแปลงกิจกรรม"');
+
+  CURRENT = contextFor(id); // ทักกลับไปหาสมาชิก
+  push('🎉 ได้รับอนุญาตแล้วค่ะ! ยินดีที่ได้ช่วยนะคะ\n\n' +
+    'ลองพิมพ์:\n📌 "หาหมอฟัน พรุ่งนี้ 10 โมง"\n📅 "ดูนัด" / "ดูนัดสัปดาห์นี้"\n✏️ "แก้นัดหมอฟัน เป็นบ่ายโมง"\n🗑 "ยกเลิกนัดหมอฟัน พรุ่งนี้"\n🌤 แชร์ตำแหน่ง แล้วพิมพ์ "อากาศ"\n\n' +
+    '⏰ จะเตือนก่อนนัด 1 ชม. / 30 นาที / 5 นาที\n🌅 สรุปนัดทุกเช้า 6 โมง\n🌙 เตือนนัดพรุ่งนี้ตอน 2 ทุ่ม');
+  CURRENT = contextFor(getOwnerId());
+}
+
+function handleListMembers(replyToken) {
+  const members = getMembers();
+  const pending = getPending();
+  const memberIds = Object.keys(members);
+  const waiting = Object.keys(pending).filter(id => !pending[id].rejected);
+  let msg = '👥 สมาชิก ' + memberIds.length + ' คน\n────────────────\n';
+  msg += memberIds.length ? memberIds.map(id => '• ' + members[id].name).join('\n') : '(ยังไม่มี)';
+  if (waiting.length) msg += '\n\n⏳ รออนุญาต:\n' + waiting.map(id => '• ' + pending[id].name).join('\n');
+  msg += '\n────────────────\nลบ: "ลบสมาชิก <ชื่อ>"';
+  reply(replyToken, msg);
+}
+
+// ลบแค่สิทธิ์ — ปฏิทินของคนนั้นยังเก็บไว้ ไม่ลบนัดทิ้ง
+function handleRemoveMember(query, replyToken) {
+  const members = getMembers();
+  const ids = findByName(members, query);
+  if (ids.length !== 1) {
+    reply(replyToken, ids.length === 0 ? '❌ ไม่พบสมาชิกชื่อ "' + query + '" ค่ะ' : '❓ ชื่อซ้ำกันหลายคน พิมพ์ชื่อให้ครบนะคะ');
+    return;
+  }
+  const removed = members[ids[0]];
+  delete members[ids[0]];
+  saveMembers(members);
+  reply(replyToken, '🗑 ลบ ' + removed.name + ' ออกจากสมาชิกแล้วค่ะ\nปฏิทิน "นัดของ ' + removed.name + '" ยังเก็บไว้ใน Google Calendar ไม่ได้ลบ');
 }
 
 // ─────────────────────────────────────────────
@@ -114,7 +310,7 @@ function handleCancel(text, replyToken) {
     const [y, mo, d] = parsed.date.split('-').map(Number);
     const start = new Date(y, mo - 1, d, 0, 0, 0);
     const end   = new Date(y, mo - 1, d, 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    const events = getCalendar().getEvents(start, end);
     const keyword = (parsed.keyword || '').trim().toLowerCase();
     const matched = keyword ? events.filter(e => e.getTitle().toLowerCase().includes(keyword)) : events;
     if (matched.length === 0) { reply(replyToken, '❌ ไม่พบนัดในวันที่ระบุ'); return; }
@@ -143,7 +339,7 @@ function handleViewEvents(text, replyToken) {
     const [ey, em, ed] = parsed.endDate.split('-').map(Number);
     const start = new Date(sy, sm - 1, sd, 0, 0, 0);
     const end   = new Date(ey, em - 1, ed, 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    const events = getCalendar().getEvents(start, end);
     if (events.length === 0) { reply(replyToken, '📭 ไม่มีนัดในช่วงที่ระบุ'); return; }
     const label = parsed.startDate === parsed.endDate
       ? Utilities.formatDate(start, 'Asia/Bangkok', 'dd/MM/yyyy')
@@ -174,7 +370,7 @@ function handleEditEvent(text, replyToken) {
     const [sy, sm, sd] = p.searchDate.split('-').map(Number);
     const searchStart = new Date(sy, sm - 1, sd, 0, 0, 0);
     const searchEnd   = new Date(sy, sm - 1, sd, 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(searchStart, searchEnd);
+    const events = getCalendar().getEvents(searchStart, searchEnd);
     const keyword = (p.keyword || '').trim().toLowerCase();
     const matched = keyword ? events.filter(e => e.getTitle().toLowerCase().includes(keyword)) : events;
     if (matched.length === 0) { reply(replyToken, '❌ ไม่พบนัดที่ระบุ'); return; }
@@ -196,7 +392,7 @@ function handleEditEvent(text, replyToken) {
       newEnd   = evt.getEndTime();
     }
     evt.deleteEvent();
-    CalendarApp.getCalendarById(CALENDAR_ID).createEvent(newTitle, newStart, newEnd);
+    getCalendar().createEvent(newTitle, newStart, newEnd);
     const ds = Utilities.formatDate(newStart, 'Asia/Bangkok', 'dd/MM/yyyy HH:mm');
     reply(replyToken, '✏️ แก้ไขนัดแล้ว!\n📌 ' + newTitle + '\n🗓 ' + ds + ' น.');
   } catch(e) { reply(replyToken, '❌ เกิดข้อผิดพลาด ลองใหม่อีกครั้ง'); }
@@ -224,7 +420,7 @@ function handleHoliday(text, replyToken) {
     }
     const [y, mo, d] = parsed.date.split('-').map(Number);
     const date = new Date(y, mo - 1, d);
-    CalendarApp.getCalendarById(CALENDAR_ID).createAllDayEvent('วันหยุด', date);
+    getCalendar().createAllDayEvent('วันหยุด', date);
     const ds = Utilities.formatDate(date, 'Asia/Bangkok', 'dd/MM/yyyy');
     reply(replyToken, '✅ บันทึกวันหยุดแล้วค่ะ!\n🎉 ' + ds);
   } catch(e) { reply(replyToken, '❌ เกิดข้อผิดพลาด ลองใหม่อีกครั้ง'); }
@@ -362,8 +558,8 @@ function seedMyCards() {
 
 function getWeather() {
   const props = PropertiesService.getScriptProperties();
-  const lat = props.getProperty('WEATHER_LAT');
-  const lon = props.getProperty('WEATHER_LON');
+  const lat = props.getProperty(userKey('WEATHER_LAT'));
+  const lon = props.getProperty(userKey('WEATHER_LON'));
   const weatherKey = props.getProperty('WEATHER_KEY');
   if (!lat || !lon || !weatherKey) return null;
   try {
@@ -372,7 +568,7 @@ function getWeather() {
     if (data.cod !== 200) return null;
     const id = data.weather[0].id;
     const icon = id >= 200 && id < 300 ? '⛈' : id < 400 ? '🌦' : id < 600 ? '🌧' : id < 700 ? '❄️' : id < 800 ? '🌫' : id === 800 ? '☀️' : '⛅';
-    const locationName = props.getProperty('WEATHER_LOCATION') || '';
+    const locationName = props.getProperty(userKey('WEATHER_LOCATION')) || '';
     let msg = icon + ' อากาศวันนี้' + (locationName ? ' — ' + locationName : '') + '\n';
     msg += '🌡 ' + Math.round(data.main.temp) + '°C (รู้สึกเหมือน ' + Math.round(data.main.feels_like) + '°C)\n';
     msg += '💧 ความชื้น ' + data.main.humidity + '%  💨 ลม ' + Math.round(data.wind.speed * 3.6) + ' กม./ชม.\n';
@@ -383,20 +579,22 @@ function getWeather() {
 
 function handleSetLocation(message, replyToken) {
   const props = PropertiesService.getScriptProperties();
-  props.setProperty('WEATHER_LAT', String(message.latitude));
-  props.setProperty('WEATHER_LON', String(message.longitude));
+  props.setProperty(userKey('WEATHER_LAT'), String(message.latitude));
+  props.setProperty(userKey('WEATHER_LON'), String(message.longitude));
   const name = message.address || 'ตำแหน่งที่แชร์';
-  props.setProperty('WEATHER_LOCATION', name);
+  props.setProperty(userKey('WEATHER_LOCATION'), name);
   reply(replyToken, '📍 บันทึกตำแหน่งแล้วค่ะ!\n' + name + '\n\nจะแจ้งสภาพอากาศที่นี่ทุกเช้า 6 โมงเลยนะคะ 🌤');
 }
 
 // ─────────────────────────────────────────────
-function morningBriefing() {
+function morningBriefing() { forEachUser(morningBriefingFor, 'morningBriefing'); }
+
+function morningBriefingFor() {
   try {
     const today = new Date();
     const start = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, 0, 0);
     const end   = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    const events = getCalendar().getEvents(start, end);
     const days = ['อาทิตย์','จันทร์','อังคาร','พุธ','พฤหัส','ศุกร์','เสาร์'];
     const ds = Utilities.formatDate(today, 'Asia/Bangkok', 'dd/MM/yyyy');
     let msg;
@@ -420,7 +618,9 @@ function morningBriefing() {
 }
 
 // ─────────────────────────────────────────────
-function nightBriefing() {
+function nightBriefing() { forEachUser(nightBriefingFor, 'nightBriefing'); }
+
+function nightBriefingFor() {
   try {
     const now = new Date();
     const props = PropertiesService.getScriptProperties();
@@ -428,13 +628,13 @@ function nightBriefing() {
     const ds = Utilities.formatDate(t, 'Asia/Bangkok', 'dd/MM/yyyy');
 
     // กัน trigger ยิงซ้ำในวันเดียวกัน
-    if (props.getProperty('NIGHT_BRIEFED') === ds) return;
+    if (props.getProperty(userKey('NIGHT_BRIEFED')) === ds) return;
 
     const start = new Date(t.getFullYear(), t.getMonth(), t.getDate(), 0, 0, 0);
     const end   = new Date(t.getFullYear(), t.getMonth(), t.getDate(), 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    const events = getCalendar().getEvents(start, end);
 
-    props.setProperty('NIGHT_BRIEFED', ds);
+    props.setProperty(userKey('NIGHT_BRIEFED'), ds);
     if (events.length === 0) return; // พรุ่งนี้ว่าง — ไม่ต้องกวนตอนกลางคืน
 
     const days = ['อาทิตย์','จันทร์','อังคาร','พุธ','พฤหัส','ศุกร์','เสาร์'];
@@ -457,11 +657,13 @@ function nightBriefing() {
 }
 
 // ─────────────────────────────────────────────
-function checkReminders() {
+function checkReminders() { forEachUser(checkRemindersFor, 'checkReminders'); }
+
+function checkRemindersFor() {
   const now = new Date();
   const props = PropertiesService.getScriptProperties();
-  const notified = JSON.parse(props.getProperty('NOTIFIED') || '{}');
-  const cal = CalendarApp.getCalendarById(CALENDAR_ID);
+  const notified = JSON.parse(props.getProperty(userKey('NOTIFIED')) || '{}');
+  const cal = getCalendar();
 
   cal.getEvents(new Date(now.getTime() + 55 * 60000), new Date(now.getTime() + 65 * 60000)).forEach(e => {
     const key = e.getId() + '_60';
@@ -493,7 +695,7 @@ function checkReminders() {
   });
   const cutoff = now.getTime() - 86400000;
   Object.keys(notified).forEach(k => { if (notified[k] < cutoff) delete notified[k]; });
-  props.setProperty('NOTIFIED', JSON.stringify(notified));
+  props.setProperty(userKey('NOTIFIED'), JSON.stringify(notified));
 }
 
 // ─────────────────────────────────────────────
@@ -502,7 +704,7 @@ function getTodayEvents() {
     const today = new Date();
     const start = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 0, 0, 0);
     const end   = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59);
-    const events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    const events = getCalendar().getEvents(start, end);
     if (events.length === 0) return 'วันนี้ไม่มีนัดหมาย';
     return 'นัดวันนี้ ' + events.length + ' รายการ: ' + events.map(e =>
       Utilities.formatDate(e.getStartTime(), 'Asia/Bangkok', 'HH:mm') + ' — ' + e.getTitle()
@@ -513,8 +715,8 @@ function getTodayEvents() {
 // ─────────────────────────────────────────────
 function callOpenAI(userMessage) {
   const props = PropertiesService.getScriptProperties();
-  let history = JSON.parse(props.getProperty('CHAT_HISTORY') || '[]');
-  const profile = JSON.parse(props.getProperty('USER_PROFILE') || '{}');
+  let history = JSON.parse(props.getProperty(userKey('CHAT_HISTORY')) || '[]');
+  const profile = JSON.parse(props.getProperty(userKey('USER_PROFILE')) || '{}');
 
   const botName = profile['ชื่อบอท'] || 'เลขา';
   let profileNote = '';
@@ -554,7 +756,7 @@ ${getTodayEvents()}`;
   history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: aiReply });
   if (history.length > 20) history = history.slice(-20);
-  props.setProperty('CHAT_HISTORY', JSON.stringify(history));
+  props.setProperty(userKey('CHAT_HISTORY'), JSON.stringify(history));
 
   saveProfileIfMentioned(userMessage, aiReply, props);
   return aiReply;
@@ -562,7 +764,7 @@ ${getTodayEvents()}`;
 
 // ─────────────────────────────────────────────
 function saveProfileIfMentioned(userMessage, aiReply, props) {
-  const profile = JSON.parse(props.getProperty('USER_PROFILE') || '{}');
+  const profile = JSON.parse(props.getProperty(userKey('USER_PROFILE')) || '{}');
   const prompt = 'บทสนทนา:\nเจ้านาย: "' + userMessage + '"\nเลขา: "' + aiReply + '"\n\nมีข้อมูลสำคัญที่ควรจำมั้ย? ตอบ JSON อย่างเดียว:\nถ้ามี: {"hasInfo":true,"key":"ชื่อเจ้านาย","value":"เรยา"}\nถ้าไม่มี: {"hasInfo":false}\nkey ที่รองรับ: ชื่อเจ้านาย, ชื่อบอท, ส่วนสูง, น้ำหนัก, อาชีพ, วันเกิด';
   try {
     const res = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {
@@ -576,15 +778,15 @@ function saveProfileIfMentioned(userMessage, aiReply, props) {
     const result = JSON.parse(content);
     if (result.hasInfo && result.key && result.value) {
       profile[result.key] = result.value;
-      props.setProperty('USER_PROFILE', JSON.stringify(profile));
+      props.setProperty(userKey('USER_PROFILE'), JSON.stringify(profile));
     }
-  } catch(e) {}
+  } catch(e) { Logger.log('⚠️ saveProfileIfMentioned: ' + e.message); }
 }
 
 // ─────────────────────────────────────────────
+// ส่งหาคนที่กำลังทำงานให้อยู่ (CURRENT) — ถ้ารันจาก trigger ของเจ้าของ (CURRENT = null) ส่งหาเจ้าของ
 function push(msg) {
-  const props = PropertiesService.getScriptProperties();
-  const userId = props.getProperty('USER_ID');
+  const userId = CURRENT ? CURRENT.userId : getOwnerId();
   if (!userId) return;
   UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
     method: 'post',
@@ -1026,7 +1228,7 @@ function monthEndAlert() {
     }
     msg += Number(savingRate) >= 20 ? '\n🌟 ออมได้ดีมากค่ะ เดือนหน้าทำต่อไปนะ!' : Number(savingRate) < 10 ? '\n💡 เดือนหน้าลองตั้งเป้าออม 10% ดูนะคะ!' : '';
     push(msg);
-  } catch(e) {}
+  } catch(e) { Logger.log('❌ monthEndAlert ล้มเหลว: ' + e.message); }
 }
 
 // ─────────────────────────────────────────────
@@ -1170,7 +1372,7 @@ function checkNightBriefing() {
   const ds = Utilities.formatDate(t, 'Asia/Bangkok', 'dd/MM/yyyy');
   let events = [];
   try {
-    events = CalendarApp.getCalendarById(CALENDAR_ID).getEvents(start, end);
+    events = getCalendar().getEvents(start, end);
     ok('อ่านปฏิทินได้ — พรุ่งนี้ ' + ds + ' มี ' + events.length + ' รายการ');
     events.forEach(e => L('     • ' + (e.isAllDayEvent() ? 'ทั้งวัน' :
       Utilities.formatDate(e.getStartTime(), 'Asia/Bangkok', 'HH:mm')) + ' — ' + e.getTitle()));
@@ -1196,7 +1398,7 @@ function checkNightBriefing() {
     // ถ้ามีนัดจริง ส่งของจริงตามไปให้ดูหน้าตา
     if (events.length > 0 && code === 200) {
       props.deleteProperty('NIGHT_BRIEFED');
-      nightBriefing();
+      nightBriefingFor(); // เฉพาะของเจ้าของ ไม่ส่งไปหาสมาชิกตอนทดสอบ
       ok('ส่งข้อความตัวจริงตามไปแล้ว');
     }
   }
